@@ -1,0 +1,123 @@
+#!/bin/bash
+
+set -e
+
+PROJECT_DIR="$HOME/secure-cloud-storage"
+DB_PATH="/mnt/secure-storage/secure-cloud-storage/database.db"
+SERVICE_FILE="$PROJECT_DIR/backend/services/blockchain_service.py"
+
+cd "$PROJECT_DIR/blockchain"
+
+echo "======================================"
+echo " SecureVault Blockchain Recovery"
+echo "======================================"
+
+# Check Hardhat node
+echo "[1/5] Checking blockchain node..."
+
+curl -sf -X POST http://127.0.0.1:8545 \
+-H "Content-Type: application/json" \
+-d '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' \
+> /dev/null || {
+    echo "ERROR: Blockchain node is not running."
+    exit 1
+}
+
+# Backup backend service
+cp "$SERVICE_FILE" "$SERVICE_FILE.backup"
+
+# Deploy contract
+echo "[2/5] Deploying contract..."
+
+DEPLOY_OUTPUT=$(npx hardhat run scripts/deploy.js --network localhost)
+
+echo "$DEPLOY_OUTPUT"
+
+CONTRACT_ADDRESS=$(echo "$DEPLOY_OUTPUT" | grep "Contract address:" | awk '{print $3}')
+
+if [ -z "$CONTRACT_ADDRESS" ]; then
+    echo "ERROR: Deployment failed."
+    exit 1
+fi
+
+# Update backend address
+echo "[3/5] Updating backend..."
+
+python3 - "$SERVICE_FILE" "$CONTRACT_ADDRESS" <<'PY'
+import re
+import sys
+
+path, address = sys.argv[1], sys.argv[2]
+
+with open(path) as f:
+    content = f.read()
+
+content, count = re.subn(
+    r'CONTRACT_ADDRESS\s*=\s*"0x[a-fA-F0-9]{40}"',
+    f'CONTRACT_ADDRESS = "{address}"',
+    content,
+    count=1
+)
+
+if count != 1:
+    raise SystemExit("Failed to update contract address.")
+
+with open(path, "w") as f:
+    f.write(content)
+PY
+
+# Restore hashes
+echo "[4/5] Restoring hashes from database..."
+
+cd "$PROJECT_DIR"
+source venv/bin/activate
+
+python3 - "$DB_PATH" <<'PY'
+import sqlite3
+import sys
+
+from backend.services.blockchain_service import store_hash, verify_hash
+
+db_path = sys.argv[1]
+
+conn = sqlite3.connect(db_path)
+records = conn.execute(
+    "SELECT id, original_filename, sha256_hash FROM files ORDER BY id"
+).fetchall()
+conn.close()
+
+print(f"Total records: {len(records)}")
+
+failed = []
+
+for file_id, filename, file_hash in records:
+    try:
+        receipt = store_hash(file_id, file_hash)
+
+        if receipt.status != 1:
+            failed.append(file_id)
+            print(f"FAILED: {file_id} - transaction failed")
+            continue
+
+        verified = verify_hash(file_id, file_hash)
+
+        if verified:
+            print(f"VERIFIED: {file_id} - {filename}")
+        else:
+            failed.append(file_id)
+            print(f"FAILED VERIFICATION: {file_id} - {filename}")
+
+    except Exception as e:
+        failed.append(file_id)
+        print(f"ERROR: {file_id} - {filename}: {e}")
+
+if failed:
+    print("Recovery incomplete. Failed IDs:", failed)
+    sys.exit(1)
+
+print("All hashes restored and verified.")
+PY
+
+echo "[5/5] Recovery successful!"
+echo "New contract address: $CONTRACT_ADDRESS"
+echo "======================================"

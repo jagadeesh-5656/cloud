@@ -1,0 +1,117 @@
+from backend.database import get_all_files, save_file_metadata, get_dashboard_stats
+from io import BytesIO
+from flask import send_file, Blueprint, request, jsonify
+
+from backend.services.download_service import download_file
+from backend.services.file_service import store_file
+from backend.services.blockchain_service import store_hash
+
+from backend.utils.auth_middleware import token_required
+
+file_routes = Blueprint("file_routes", __name__)
+
+
+# =========================
+# UPLOAD FILE
+# =========================
+@file_routes.route("/upload", methods=["POST"])
+@token_required
+def upload_file():
+
+    if "file" not in request.files:
+        return jsonify({"error": "No file provided"}), 400
+
+    uploaded_file = request.files["file"]
+
+    if uploaded_file.filename == "":
+        return jsonify({"error": "No filename provided"}), 400
+
+    # Read uploaded file
+    file_data = uploaded_file.read()
+
+    # Hash, encrypt, and store file
+    file_info = store_file(
+        file_data,
+        uploaded_file.filename
+    )
+
+    # Save metadata with authenticated user's ID
+    file_id = save_file_metadata(
+        file_info["original_filename"],
+        file_info["stored_filename"],
+        file_info["file_size"],
+        file_info["sha256_hash"],
+        request.user_id
+    )
+
+    # Store file hash on blockchain
+    try:
+        blockchain_receipt = store_hash(
+            file_id,
+            file_info["sha256_hash"]
+        )
+
+        blockchain_status = "verified"
+        blockchain_transaction = blockchain_receipt
+
+    except Exception as error:
+        print("Blockchain registration failed:", error)
+
+        blockchain_status = "failed"
+        blockchain_transaction = None
+
+    return jsonify({
+        "message": "File uploaded successfully",
+        "file_id": file_id,
+        "original_filename": file_info["original_filename"],
+        "stored_filename": file_info["stored_filename"],
+        "file_size": file_info["file_size"],
+        "sha256_hash": file_info["sha256_hash"],
+        "blockchain_status": blockchain_status,
+        "blockchain_transaction": blockchain_transaction
+    }), 201
+
+
+# =========================
+# DOWNLOAD FILE
+# =========================
+@file_routes.route("/download/<int:file_id>", methods=["GET"])
+@token_required
+def download_file_route(file_id):
+
+    result, error = download_file(file_id, request.user_id)
+
+    if error:
+        return jsonify({"error": error}), 404
+
+    return send_file(
+        BytesIO(result["file_data"]),
+        as_attachment=True,
+        download_name=result["filename"],
+        mimetype="application/octet-stream"
+    )
+
+
+# =========================
+# LIST USER FILES
+# =========================
+@file_routes.route("/", methods=["GET"])
+@token_required
+def list_files():
+
+    # Only return files belonging to the logged-in user
+    files = get_all_files(request.user_id)
+
+    return jsonify({
+        "files": files
+    }), 200
+# =========================
+# DASHBOARD STATISTICS
+# =========================
+@file_routes.route("/dashboard", methods=["GET"])
+@token_required
+def dashboard():
+
+    stats = get_dashboard_stats(request.user_id)
+
+    return jsonify(stats), 200

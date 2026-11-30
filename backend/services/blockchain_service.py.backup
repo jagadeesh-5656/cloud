@@ -1,0 +1,71 @@
+import json
+import os
+
+from web3 import Web3
+
+
+# Local blockchain connection
+BLOCKCHAIN_URL = "http://127.0.0.1:8545"
+
+# Deployed smart contract address
+CONTRACT_ADDRESS = "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512"
+# Hardhat development account
+PRIVATE_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+
+# Connect to blockchain
+web3 = Web3(Web3.HTTPProvider(BLOCKCHAIN_URL))
+
+# Load contract ABI
+ABI_PATH = os.path.join(
+    os.path.dirname(__file__),
+    "../../blockchain/artifacts/contracts/Lock.sol/FileIntegrity.json"
+)
+
+ABI_PATH = os.path.abspath(ABI_PATH)
+
+with open(ABI_PATH, "r") as file:
+    contract_data = json.load(file)
+
+contract_abi = contract_data["abi"]
+
+# Create contract object
+contract = web3.eth.contract(
+    address=Web3.to_checksum_address(CONTRACT_ADDRESS),
+    abi=contract_abi
+)
+
+
+def store_hash(file_id, file_hash):
+    account = web3.eth.account.from_key(PRIVATE_KEY)
+
+    transaction = contract.functions.storeHash(
+        file_id,
+        file_hash
+    ).build_transaction({
+        "from": account.address,
+        "nonce": web3.eth.get_transaction_count(account.address),
+        "gas": 200000,
+        "gasPrice": web3.eth.gas_price,
+        "chainId": web3.eth.chain_id
+    })
+
+    signed_transaction = account.sign_transaction(transaction)
+
+    transaction_hash = web3.eth.send_raw_transaction(
+        signed_transaction.raw_transaction
+    )
+
+    receipt = web3.eth.wait_for_transaction_receipt(transaction_hash)
+
+    return receipt
+
+
+def get_hash(file_id):
+    return contract.functions.getHash(file_id).call()
+
+
+def verify_hash(file_id, file_hash):
+    return contract.functions.verifyHash(
+        file_id,
+        file_hash
+    ).call()
